@@ -140,6 +140,9 @@ def process_transition_tick(junction_id):
         "junction"
     ).get(junction_id=junction_id)
 
+    if state.mode in {"DEGRADED", "FAIL_SAFE"}:
+        return None
+
     if not state.junction.is_active:
         raise TransitionCoordinatorError(
             "Junction is inactive."
@@ -190,6 +193,19 @@ def process_controller_ack(
     command_id,
     confirmed_signals,
 ):
+    """Process a valid, timely controller acknowledgement."""
+
+    from datetime import timedelta
+
+    from .safety_validator import SignalSafetyError
+
+    from .fault_handler import (
+        COMMAND_TIMEOUT_SECONDS,
+        process_controller_nack,
+        process_command_timeout,
+        process_controller_offline,
+    )
+
     command = ControllerCommand.objects.select_related(
         "controller"
     ).get(
@@ -204,14 +220,17 @@ def process_controller_ack(
         }
 
     if command.status != ControllerCommand.CommandStatus.PENDING:
-        raise TransitionCoordinatorError(
-            "Command is no longer pending."
-        )
+        return {
+            "status": "ACK_REJECTED",
+            "command_id": str(command.command_id),
+            "command_status": command.status,
+            "reason": "Command is no longer pending.",
+        }
 
     state = JunctionState.objects.select_related(
         "junction"
     ).get(
-        junction_id=command.controller.junction_id
+        junction_id=command.controller.junction_id,
     )
 
     if not state.junction.is_active:
@@ -219,7 +238,25 @@ def process_controller_ack(
             "Junction is inactive."
         )
 
-    if command.controller.status != Controller.Status.ONLINE:
+    now = timezone.now()
+
+    deadline = command.sent_at + timedelta(
+        seconds=COMMAND_TIMEOUT_SECONDS
+    )
+
+    if now >= deadline:
+        return process_command_timeout(
+            controller_id=controller_id,
+            command_id=command_id,
+        )
+
+    if command.controller.status == "OFFLINE":
+        return process_controller_offline(
+            controller_id=controller_id,
+            command_id=command_id,
+        )
+
+    if command.controller.status != "ONLINE":
         raise ControllerUnavailable(
             "Controller is not ONLINE."
         )
@@ -229,14 +266,24 @@ def process_controller_ack(
             "Stale controller acknowledgement."
         )
 
-    validate_signal_configuration(confirmed_signals)
-
-    if confirmed_signals != command.desired_state:
-        raise TransitionCoordinatorError(
-            "ACK does not match command state."
+    try:
+        validate_signal_configuration(
+            confirmed_signals
         )
 
-    now = timezone.now()
+    except SignalSafetyError as exc:
+        return process_controller_nack(
+            controller_id=controller_id,
+            command_id=command_id,
+            reason=f"Unsafe ACK configuration: {exc}",
+        )
+
+    if confirmed_signals != command.desired_state:
+        return process_controller_nack(
+            controller_id=controller_id,
+            command_id=command_id,
+            reason="ACK does not match command state.",
+        )
 
     changes = acknowledge_transition(
         state,
@@ -244,7 +291,10 @@ def process_controller_ack(
         now,
     )
 
-    state = apply_state_changes(state, changes)
+    state = apply_state_changes(
+        state,
+        changes,
+    )
 
     updated = ControllerCommand.objects.filter(
         pk=command.pk,
@@ -261,7 +311,7 @@ def process_controller_ack(
         )
 
     Controller.objects.filter(
-        pk=command.controller_id
+        pk=command.controller_id,
     ).update(
         last_ack_at=now,
         updated_at=now,
@@ -285,3 +335,4 @@ def process_controller_ack(
         "phase": state.transition_phase,
         "version": state.version,
     }
+

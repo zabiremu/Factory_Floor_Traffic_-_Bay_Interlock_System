@@ -1,10 +1,16 @@
-
+﻿
 from django.db import models
 from django.core.exceptions import ValidationError
 from apps.junctions.models import Junction
 
 
+from .managers import ImmutableAuditManager
+
+
 class AuditLog(models.Model):
+
+    objects = ImmutableAuditManager()
+
 
     class Severity(models.TextChoices):
         INFO = "INFO", "Information"
@@ -56,3 +62,4 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.event_type} - {self.created_at}"
+

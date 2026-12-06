@@ -1,328 +1,225 @@
+﻿from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import TestCase
 
-from django.db import transaction
-from django.utils import timezone
-
-from apps.junctions.models import JunctionState
-from apps.controllers.models import (
-    Controller,
-    ControllerCommand,
-)
-from apps.audit.models import AuditLog
+from .safety_validator import validate_signal_configuration, SignalSafetyError
 
 from .signal_state_machine import (
+    NORTH_SOUTH,
+    EAST_WEST,
+    ALL_RED,
+    SignalStateMachineError,
     start_transition,
     advance_transition,
     acknowledge_transition,
 )
 
-from .safety_validator import (
-    validate_signal_configuration,
-)
 
+class SignalStateMachineTests(TestCase):
 
-class ConcurrencyConflict(Exception):
-    """Raised when the junction version has changed."""
+    def setUp(self):
+        self.now = datetime.now(timezone.utc)
 
-
-class ControllerUnavailable(Exception):
-    """Raised when the controller is unavailable."""
-
-
-class TransitionCoordinatorError(Exception):
-    """Raised when a transition request cannot be processed."""
-
-
-def apply_state_changes(state, changes):
-    """Apply changes using optimistic concurrency control."""
-
-    updated = JunctionState.objects.filter(
-        pk=state.pk,
-        version=state.version,
-    ).update(
-        **changes,
-        version=state.version + 1,
-        updated_at=timezone.now(),
-    )
-
-    if updated != 1:
-        raise ConcurrencyConflict(
-            "Junction state changed. Reload and retry."
+        self.state = SimpleNamespace(
+            mode="AUTOMATIC",
+            desired_signals=NORTH_SOUTH.copy(),
+            actual_signals=NORTH_SOUTH.copy(),
+            transition_phase="IDLE",
+            transition_target=None,
+            transition_started_at=None,
+            transition_deadline=None,
+            version=0,
         )
 
-    state.refresh_from_db()
+    def apply(self, changes):
+        for key, value in changes.items():
+            setattr(self.state, key, value)
 
-    return state
-
-
-def get_online_controller(junction_id):
-    """Return the controller assigned to the junction."""
-
-    controller = Controller.objects.filter(
-        junction_id=junction_id,
-    ).first()
-
-    if controller is None:
-        raise ControllerUnavailable(
-            "No controller assigned to this junction."
+    def start(self):
+        changes = start_transition(
+            self.state,
+            target=EAST_WEST,
         )
 
-    if controller.status != Controller.Status.ONLINE:
-        raise ControllerUnavailable(
-            "Controller is not ONLINE."
+        self.apply(changes)
+
+    def ack(self, now=None):
+        changes = acknowledge_transition(
+            self.state,
+            self.state.desired_signals.copy(),
+            now or self.now,
         )
 
-    return controller
+        self.apply(changes)
 
-
-def create_controller_command(state, controller):
-    """Persist a pending controller command."""
-
-    validate_signal_configuration(
-        state.desired_signals
-    )
-
-    return ControllerCommand.objects.create(
-        controller=controller,
-        command_type="SET_SIGNALS",
-        desired_state=state.desired_signals.copy(),
-        state_version=state.version,
-        status=ControllerCommand.CommandStatus.PENDING,
-    )
-
-
-def create_audit_log(
-    state,
-    event_type,
-    description,
-    payload=None,
-    severity=AuditLog.Severity.INFO,
-):
-    """Create an append-only audit event."""
-
-    return AuditLog.objects.create(
-        junction_id=state.junction_id,
-        event_type=event_type,
-        source="TRANSITION_COORDINATOR",
-        severity=severity,
-        description=description,
-        payload=payload or {},
-    )
-
-
-@transaction.atomic
-def request_transition(junction_id, target=None):
-    """Start a safe transition and persist its command."""
-
-    state = JunctionState.objects.select_related(
-        "junction"
-    ).get(
-        junction_id=junction_id
-    )
-
-    if not state.junction.is_active:
-        raise TransitionCoordinatorError(
-            "Junction is inactive."
+    def advance(self, now):
+        changes = advance_transition(
+            self.state,
+            now=now,
         )
 
-    controller = get_online_controller(junction_id)
+        self.apply(changes)
 
-    if ControllerCommand.objects.filter(
-        controller=controller,
-        status=ControllerCommand.CommandStatus.PENDING,
-    ).exists():
-        raise TransitionCoordinatorError(
-            "A controller command is already pending."
-        )
+    def test_valid_signal_configuration(self):
+        validate_signal_configuration(NORTH_SOUTH)
+        validate_signal_configuration(EAST_WEST)
+        validate_signal_configuration(ALL_RED)
 
-    changes = start_transition(
-        state,
-        target=target,
-    )
-
-    state = apply_state_changes(state, changes)
-
-    command = create_controller_command(
-        state,
-        controller,
-    )
-
-    create_audit_log(
-        state=state,
-        event_type="TRANSITION_STARTED",
-        description="Safe signal transition requested.",
-        payload={
-            "command_id": str(command.command_id),
-            "version": state.version,
-            "phase": state.transition_phase,
-            "desired_signals": state.desired_signals,
-            "target": state.transition_target,
-        },
-    )
-
-    return command
-
-
-@transaction.atomic
-def process_transition_tick(junction_id):
-    """Advance a transition after its confirmed deadline."""
-
-    state = JunctionState.objects.select_related(
-        "junction"
-    ).get(
-        junction_id=junction_id
-    )
-
-    if not state.junction.is_active:
-        raise TransitionCoordinatorError(
-            "Junction is inactive."
-        )
-
-    controller = get_online_controller(junction_id)
-
-    if state.transition_phase == "IDLE":
-        return None
-
-    if state.transition_deadline is None:
-        return None
-
-    now = timezone.now()
-
-    if now < state.transition_deadline:
-        return None
-
-    if ControllerCommand.objects.filter(
-        controller=controller,
-        status=ControllerCommand.CommandStatus.PENDING,
-    ).exists():
-        return None
-
-    changes = advance_transition(
-        state,
-        now=now,
-    )
-
-    state = apply_state_changes(state, changes)
-
-    command = create_controller_command(
-        state,
-        controller,
-    )
-
-    create_audit_log(
-        state=state,
-        event_type="TRANSITION_ADVANCED",
-        description="Signal transition advanced.",
-        payload={
-            "command_id": str(command.command_id),
-            "version": state.version,
-            "phase": state.transition_phase,
-            "desired_signals": state.desired_signals,
-        },
-    )
-
-    return command
-
-
-@transaction.atomic
-def process_controller_ack(
-    controller_id,
-    command_id,
-    confirmed_signals,
-):
-    """Process a matching ACK from a trusted controller."""
-
-    command = ControllerCommand.objects.select_related(
-        "controller"
-    ).get(
-        command_id=command_id,
-        controller_id=controller_id,
-    )
-
-    if command.status == ControllerCommand.CommandStatus.ACK:
-        return {
-            "status": "DUPLICATE_ACK",
-            "command_id": str(command.command_id),
+    def test_conflicting_green_rejected(self):
+        invalid = {
+            key: "GREEN"
+            for key in ALL_RED
         }
 
-    if command.status != ControllerCommand.CommandStatus.PENDING:
-        raise TransitionCoordinatorError(
-            "Command is no longer pending."
+        with self.assertRaises(SignalSafetyError):
+            validate_signal_configuration(invalid)
+
+    def test_transition_starts_with_yellow(self):
+        self.start()
+
+        self.assertEqual(
+            self.state.transition_phase,
+            "YELLOW",
         )
 
-    state = JunctionState.objects.select_related(
-        "junction"
-    ).get(
-        junction_id=command.controller.junction_id
-    )
-
-    if not state.junction.is_active:
-        raise TransitionCoordinatorError(
-            "Junction is inactive."
+        self.assertIn(
+            "YELLOW",
+            self.state.desired_signals.values(),
         )
 
-    if command.controller.status != Controller.Status.ONLINE:
-        raise ControllerUnavailable(
-            "Controller is not ONLINE."
+        self.assertNotIn(
+            "GREEN",
+            self.state.desired_signals.values(),
         )
 
-    if command.state_version != state.version:
-        raise ConcurrencyConflict(
-            "Stale controller acknowledgement."
+        self.assertEqual(
+            self.state.actual_signals,
+            NORTH_SOUTH,
         )
 
-    validate_signal_configuration(confirmed_signals)
+    def test_target_is_preserved(self):
+        self.start()
 
-    if confirmed_signals != command.desired_state:
-        raise TransitionCoordinatorError(
-            "ACK does not match command state."
+        self.assertEqual(
+            self.state.transition_target,
+            EAST_WEST,
         )
 
-    now = timezone.now()
+    def test_no_ack_no_advance(self):
+        self.start()
 
-    changes = acknowledge_transition(
-        state,
-        confirmed_signals,
-        now,
-    )
+        with self.assertRaises(SignalStateMachineError):
+            self.advance(
+                self.now + timedelta(seconds=10)
+            )
 
-    state = apply_state_changes(state, changes)
+    def test_overlapping_transition_rejected(self):
+        self.start()
 
-    updated = ControllerCommand.objects.filter(
-        pk=command.pk,
-        status=ControllerCommand.CommandStatus.PENDING,
-    ).update(
-        status=ControllerCommand.CommandStatus.ACK,
-        acknowledged_at=now,
-        response_message="Controller acknowledged command.",
-    )
+        with self.assertRaises(SignalStateMachineError):
+            start_transition(
+                self.state,
+                target=EAST_WEST,
+            )
 
-    if updated != 1:
-        raise ConcurrencyConflict(
-            "Command status changed concurrently."
+    def test_full_safe_transition(self):
+        self.start()
+        self.ack()
+
+        self.assertEqual(
+            self.state.transition_deadline,
+            self.now + timedelta(seconds=5),
         )
 
-    Controller.objects.filter(
-        pk=command.controller_id
-    ).update(
-        last_ack_at=now,
-        updated_at=now,
-    )
+        self.advance(
+            self.now + timedelta(seconds=5)
+        )
 
-    create_audit_log(
-        state=state,
-        event_type="CONTROLLER_ACK",
-        description="Controller confirmed signal state.",
-        payload={
-            "command_id": str(command.command_id),
-            "version": state.version,
-            "phase": state.transition_phase,
-            "actual_signals": state.actual_signals,
-        },
-    )
+        self.assertEqual(
+            self.state.transition_phase,
+            "ALL_RED",
+        )
 
-    return {
-        "status": "ACK",
-        "command_id": str(command.command_id),
-        "phase": state.transition_phase,
-        "version": state.version,
-    }
+        self.assertEqual(
+            self.state.desired_signals,
+            ALL_RED,
+        )
+
+        red_ack_time = self.now + timedelta(seconds=5)
+
+        self.ack(red_ack_time)
+
+        self.assertEqual(
+            self.state.transition_deadline,
+            red_ack_time + timedelta(seconds=2),
+        )
+
+        self.advance(
+            self.now + timedelta(seconds=7)
+        )
+
+        self.assertEqual(
+            self.state.transition_phase,
+            "GREEN_PENDING",
+        )
+
+        self.assertEqual(
+            self.state.actual_signals,
+            ALL_RED,
+        )
+
+        self.ack(
+            self.now + timedelta(seconds=7)
+        )
+
+        self.assertEqual(
+            self.state.transition_phase,
+            "IDLE",
+        )
+
+        self.assertEqual(
+            self.state.actual_signals,
+            EAST_WEST,
+        )
+
+        self.assertIsNone(
+            self.state.transition_target
+        )
+
+    def test_duplicate_ack_rejected(self):
+        self.start()
+        self.ack()
+
+        with self.assertRaises(SignalStateMachineError):
+            self.ack()
+
+    def test_degraded_mode_blocks_transition(self):
+        self.state.mode = "DEGRADED"
+
+        with self.assertRaises(SignalStateMachineError):
+            self.start()
+
+    def test_fail_safe_mode_blocks_transition(self):
+        self.state.mode = "FAIL_SAFE"
+
+        with self.assertRaises(SignalStateMachineError):
+            self.start()
+
+    def test_initial_all_red_requires_clearance(self):
+        self.state.desired_signals = ALL_RED.copy()
+        self.state.actual_signals = ALL_RED.copy()
+
+        self.start()
+
+        self.assertEqual(
+            self.state.transition_phase,
+            "ALL_RED",
+        )
+
+        self.ack()
+
+        self.assertEqual(
+            self.state.transition_deadline,
+            self.now + timedelta(seconds=2),
+        )
+
