@@ -12,6 +12,10 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 
 from pathlib import Path
 
+# Production deployment configuration
+
+import os
+import dj_database_url
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -121,3 +125,69 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.0/howto/static-files/
 
 STATIC_URL = 'static/'
+
+
+IS_PRODUCTION = (
+    os.environ.get("VERCEL") == "1"
+    or os.environ.get("DJANGO_ENV") == "production"
+)
+
+if IS_PRODUCTION:
+    DEBUG = False
+
+    SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]
+
+    ALLOWED_HOSTS = [
+        host.strip()
+        for host in os.environ.get(
+            "DJANGO_ALLOWED_HOSTS", ""
+        ).split(",")
+        if host.strip()
+    ]
+
+    DATABASES = {
+        "default": dj_database_url.parse(
+            os.environ["DATABASE_URL"],
+            conn_max_age=0,
+            ssl_require=True,
+        )
+    }
+
+    SECURE_PROXY_SSL_HEADER = (
+        "HTTP_X_FORWARDED_PROTO",
+        "https",
+    )
+
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+
+    CSRF_TRUSTED_ORIGINS = [
+        origin.strip()
+        for origin in os.environ.get(
+            "CSRF_TRUSTED_ORIGINS", ""
+        ).split(",")
+        if origin.strip()
+    ]
+
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+if "corsheaders" not in INSTALLED_APPS:
+    INSTALLED_APPS += ["corsheaders"]
+
+if "corsheaders.middleware.CorsMiddleware" not in MIDDLEWARE:
+    MIDDLEWARE.insert(
+        0,
+        "corsheaders.middleware.CorsMiddleware",
+    )
+
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ALLOWED_ORIGINS",
+        "http://127.0.0.1:5173,http://localhost:5173",
+    ).split(",")
+    if origin.strip()
+]
+
+CORS_ALLOW_ALL_ORIGINS = False
