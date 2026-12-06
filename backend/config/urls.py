@@ -1,4 +1,4 @@
-from django.contrib import admin
+﻿from django.contrib import admin
 from django.urls import path, include
 
 
@@ -11,7 +11,7 @@ urlpatterns = [
 
     path("api/telemetry-monitoring/", include("apps.telemetry.monitoring_urls")),		
 ]
-    urlpatterns += [
+urlpatterns += [
         path("api/", include("apps.controllers.urls")),
     ]
 
@@ -26,4 +26,5 @@ urlpatterns += [
 urlpatterns += [
     path("api/", include("apps.junctions.command_urls")),
 ]
+
 
