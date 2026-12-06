@@ -8,6 +8,8 @@ urlpatterns = [
     path("api/", include("apps.junctions.urls")),
 
     path("api/", include("apps.telemetry.urls")),
+
+path("api/telemetry-monitoring/", include("apps.telemetry.monitoring_urls")),		
 ]
 urlpatterns += [
     path("api/", include("apps.controllers.urls")),
@@ -24,3 +26,4 @@ urlpatterns += [
 urlpatterns += [
     path("api/", include("apps.junctions.command_urls")),
 ]
+
